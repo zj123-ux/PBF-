@@ -193,6 +193,8 @@ class EnsureExcelReadyBindingTest(unittest.TestCase):
             mock.patch.object(bs, "clear_excel_owner", new=lambda *a, **k: None),
             mock.patch.object(bs, "_start_ao_login", return_value=handle),
             mock.patch.object(bs, "_ensure_visible", new=lambda e: None),
+            mock.patch.object(bs, "_has_visible_window", new=lambda pid: True),
+            mock.patch.object(bs, "_background_minimize", new=lambda p, b: None),
             mock.patch.object(bs, "_record_owner", return_value="reused"),
             mock.patch.object(bs.time, "sleep", new=lambda s: None),
         ]
@@ -264,6 +266,8 @@ class EnsureExcelReadyBindingTest(unittest.TestCase):
             mock.patch.object(bs, "excel_pids", return_value=[engine.pid]),
             mock.patch.object(bs, "_start_ao_login", return_value=handle),
             mock.patch.object(bs, "_ensure_visible", new=lambda e: None),
+            mock.patch.object(bs, "_has_visible_window", new=lambda pid: True),
+            mock.patch.object(bs, "_background_minimize", new=lambda p, b: None),
             mock.patch.object(bs, "_record_owner", return_value="reused"),
         ]
         started = [p.start() for p in patches]

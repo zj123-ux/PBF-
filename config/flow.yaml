@@ -12,10 +12,13 @@
 login:
   client: "333"
   lang: zh
-  timeout: 60
+  timeout: 180
   # 新开 Excel 后多久没出现 AO 登录框，就按"已用缓存凭据登录"继续。
   # 已登录时 AO 根本不弹框；空等满 timeout 会把正常会话误报成登录失败。
-  no_box_ok_sec: 30
+  # 现场实测最小化后登录框可能 60.6s 才弹，故给到 90s；timeout 必须明显大于它。
+  no_box_ok_sec: 90
+  # 宽限期后后台线程继续守候晚到登录框的时长；出现就自动填写（不阻塞启动）
+  late_watch_sec: 300
   # 复用已打开的 Excel 时守候登录框的时长（登录框约 10s 才弹）
   reuse_wait_sec: 15
   # 登录框关闭后 AO 会自动刷新所有数据源（实测占住 Excel 几十秒）。这期间

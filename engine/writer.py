@@ -6,6 +6,7 @@ Full live closed-loop verified 2026-11-11 on YCCBW028_其他成本编制表_CBG:
 """
 from __future__ import annotations
 
+import fnmatch
 import logging
 import math
 import re
@@ -80,6 +81,8 @@ class FormWriter:
         self._key_conflicts: list[tuple[str, int, int, str]] = []
         # measure_blocks：按表头动态识别出来的 {度量: {期间: 列}}（每次 preflight 重置）
         self._measure_map: Optional[dict[str, dict[str, str]]] = None
+        # 新增行维度的主数据清单兜底索引（按需读取，每次 preflight 重置）
+        self._master_cache: Optional[tuple[list[dict[str, dict[str, str]]], str]] = None
 
     # ---------- workbook / sheet ----------
 
@@ -489,7 +492,134 @@ class FormWriter:
                 continue
             log.info(f"新增行维度复制自第 {r} 行（{match_col}={value}）：{vals}")
             return vals, ""
-        return {}, f"无同产品行可复制维度 {'/'.join(cols)}"
+        copy_err = f"无同产品行可复制维度 {'/'.join(cols)}"
+        if spec.get("master_lookup"):
+            vals, master_err = self._master_dims(sheet, value, cols)
+            if not master_err:
+                log.info(f"新增行维度取自主数据清单（{match_col}={value}）：{vals}")
+                return vals, ""
+            return {}, f"{copy_err}；主数据清单兜底失败：{master_err}"
+        return {}, copy_err
+
+    def _master_index(self, sheet) -> tuple[list[dict[str, dict[str, str]]], str]:
+        """读取同工作簿主数据清单，按匹配列建 值→{目标列: 维度值} 索引。
+
+        价格表等表单在全新版本（还没查询出任何数据行）时是空表，没有同产品
+        既有行可复制 AE 产品型号/AF 客户型号/AG 产品型号状态；主数据清单 sheet
+        自带产品维度的完整属性，可作兜底来源。结果按 preflight 缓存。
+        """
+        if self._master_cache is not None:
+            return self._master_cache
+        spec = (self.cfg.get("new_row_copy") or {}).get("master_lookup") or {}
+        pattern = str(spec.get("sheet_pattern") or "*主数据清单*").strip()
+        match_headers = [str(h).strip() for h in (spec.get("match_headers") or []) if str(h).strip()]
+        header_map = {str(c).strip().upper(): str(h).strip()
+                      for c, h in (spec.get("header_map") or {}).items() if str(h).strip()}
+        if not match_headers or not header_map:
+            self._master_cache = ([], "new_row_copy.master_lookup 未配置 match_headers/header_map")
+            return self._master_cache
+
+        try:
+            wb = sheet.Parent
+            sheets = list(self.engine._retry(lambda: wb.Worksheets))
+        except Exception as exc:
+            self._master_cache = ([], f"读取工作簿工作表列表失败: {exc}")
+            return self._master_cache
+        master = None
+        names = []
+        for sh in sheets:
+            name = str(sh.Name)
+            names.append(name)
+            if fnmatch.fnmatch(name, pattern) or pattern.strip("*") in name:
+                master = sh
+                break
+        if master is None:
+            self._master_cache = ([], f"找不到主数据表（pattern={pattern}，现有: {names}）")
+            return self._master_cache
+
+        try:
+            used = self.engine._retry(lambda: master.UsedRange)
+            r0 = int(getattr(used, "Row", 1) or 1)
+            c0 = int(getattr(used, "Column", 1) or 1)
+            nr = int(getattr(getattr(used, "Rows", None), "Count", 0) or 0)
+            nc = int(getattr(getattr(used, "Columns", None), "Count", 0) or 0)
+            if nr <= 0 or nc <= 0:
+                self._master_cache = ([], "主数据表为空")
+                return self._master_cache
+            rng = (f"{self._col_letter(c0)}{r0}:"
+                   f"{self._col_letter(c0 + nc - 1)}{r0 + nr - 1}")
+            raw = self.engine._retry(lambda: master.Range(rng).Value2, attempts=4, delay=1)
+        except Exception as exc:
+            self._master_cache = ([], f"读取主数据表失败: {exc}")
+            return self._master_cache
+        if not isinstance(raw, tuple):
+            raw = ((raw,),)
+        grid = [list(r) if isinstance(r, tuple) else [r] for r in raw]
+
+        required = set(match_headers) | set(header_map.values())
+        header_idx: Optional[dict[str, int]] = None
+        header_at = -1
+        for i in range(min(80, len(grid))):
+            cells = {}
+            for j, v in enumerate(grid[i]):
+                if v not in (None, ""):
+                    cells[str(v).strip()] = j
+            if required <= set(cells):
+                header_idx = cells
+                header_at = i
+                break
+        if header_idx is None:
+            self._master_cache = (
+                [], f"主数据表前 80 行未找到表头列 {sorted(required)}")
+            return self._master_cache
+
+        maps: list[dict[str, dict[str, str]]] = [{} for _ in match_headers]
+        for i in range(header_at + 1, len(grid)):
+            row_vals = grid[i]
+            targets: dict[str, str] = {}
+            for col_key, label in header_map.items():
+                j = header_idx[label]
+                v = row_vals[j] if j < len(row_vals) else None
+                s = "" if v is None else str(v).strip()
+                if not s:
+                    targets = {}
+                    break
+                targets[col_key] = s
+            if not targets:
+                continue
+            for rank, mh in enumerate(match_headers):
+                j = header_idx[mh]
+                v = row_vals[j] if j < len(row_vals) else None
+                s = "" if v is None else str(v).strip()
+                if s and s not in maps[rank]:
+                    maps[rank][s] = targets
+        self._master_cache = (maps, "")
+        return self._master_cache
+
+    def _master_dims(self, sheet, value: str, cols: list[str]) -> tuple[dict[str, str], str]:
+        spec = (self.cfg.get("new_row_copy") or {}).get("master_lookup") or {}
+        match_headers = [str(h).strip() for h in (spec.get("match_headers") or []) if str(h).strip()]
+        maps, err = self._master_index(sheet)
+        if err:
+            return {}, err
+        key = str(value).strip()
+        folded = key.casefold()
+        for rank, _mh in enumerate(match_headers):
+            table = maps[rank] if rank < len(maps) else {}
+            hit = table.get(key)
+            if hit is None:
+                for k, v in table.items():
+                    if k.casefold() == folded:
+                        hit = v
+                        break
+            if hit is None:
+                continue
+            vals = {c: str(hit.get(c, "")).strip() for c in cols}
+            missing = [c for c, v in vals.items() if not v]
+            if missing:
+                return {}, f"主数据清单缺少列 {'/'.join(missing)}"
+            return vals, ""
+        return {}, f"主数据清单无产品 '{key}'"
 
     # ---------- 期间覆盖 ----------
 
@@ -533,6 +663,7 @@ class FormWriter:
         self._last_data_row = None
         self._key_conflicts = []
         self._measure_map = None
+        self._master_cache = None
         result.checks.append(("workbook", True, f"{wb.Name}"))
 
         # 模式检查 —— 只报告；真正的切换在写值前按「当前模式 + 目标格颜色」执行，

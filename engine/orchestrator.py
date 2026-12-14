@@ -406,6 +406,10 @@ class PbfFlow:
                 return
             except ExcelError as exc:
                 last = exc
+                if is_session_expired(exc):
+                    # 会话失效不会靠原地重试自愈；立刻抛给 run_with_recovery
+                    # 强制重启本流程的 Excel 并重新登录，避免多跑几轮阻塞
+                    raise
                 if i < attempts:
                     log.warning(f"刷新流程失败（第 {i}/{attempts} 次），{delay:.0f}s 后重试：{exc}")
                     time.sleep(delay)
