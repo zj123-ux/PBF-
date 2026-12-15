@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import fnmatch
 import json
 import logging
 import os
@@ -28,9 +29,15 @@ log = logging.getLogger(__name__)
 REUSE_LOGIN_WAIT_SEC = 15
 
 # 本工具新启动 Excel 时，登录框始终没出现的宽限时长（login.no_box_ok_sec）。
-# 超过后按"已用缓存凭据登录"继续，不再空等满 60s 后误报"AO 自动登录失败"。
-# 真正的会话失效会由后续宏操作暴露，届时提示手动登录即可。
-LAUNCH_NO_BOX_OK_SEC = 30
+# 超过后按"已用缓存凭据登录"继续，不再空等满总超时后误报"AO 自动登录失败"。
+# 现场实测 AO 受加载/最小化影响，登录框可能很久才弹（18:05 干跑在 60.6s
+# 才出现，卡在 60s 宽限的边界上）；给到 90s 才不容易把"还没弹"误判成"已登录"。
+LAUNCH_NO_BOX_OK_SEC = 90
+
+# 宽限期没等到登录框时，后台线程继续守候登录框的时长（login.late_watch_sec）。
+# 期间登录框晚出现仍会被自动填写，避免主流程的 COM 调用被模态框永久阻塞；
+# 只是不再阻塞启动阶段（handle.outcome 已置 True）。
+LATE_LOGIN_WATCH_SEC = 300
 
 # 登录成功 ≠ AO 就绪：加载项在登录框关闭后会自动刷新所有数据源（现场实测会
 # 占住 Excel UI 线程 30s 级）。这期间调 SAPSetVariable / PauseVariableSubmit
@@ -189,6 +196,12 @@ def launch_no_box_ok_sec(flow_cfg: dict) -> float:
                           "login.no_box_ok_sec")
 
 
+def late_login_watch_sec(flow_cfg: dict) -> float:
+    """宽限期后继续守候晚到登录框的时长（login.late_watch_sec）。"""
+    return _login_seconds(flow_cfg, "late_watch_sec", LATE_LOGIN_WATCH_SEC,
+                          "login.late_watch_sec")
+
+
 def _sleep_cancellable(seconds: float) -> None:
     """可被取消标志打断的等待（启动阶段取消要能及时退出）。"""
     end = time.time() + max(seconds, 0.0)
@@ -220,6 +233,136 @@ def wait_ao_login_idle(engine: ExcelEngine, flow_cfg: dict) -> None:
         log.warning("等待 AO 刷新收尾超时（%.0fs），仍继续；若随后报加载项断连，"
                     "请在 Excel 里点「重新启动」或手动切换版本", timeout)
     engine.login_settled = True
+
+
+class _HeadlessExcelError(ExcelError):
+    """导航表落在无窗口 Excel 实例里——AO 登录框无法显示，不能继续轮询等待。"""
+
+
+def _background_startupinfo():
+    """新开 Excel 时尝试最小化且不激活（SW_SHOWMINNOACTIVE=7）。
+
+    只影响本次新建的 Excel 进程；若单实例机制把文件交给已在运行的 Excel，
+    这些启动参数不起作用，不会改动用户已有窗口。
+    注意：Office 可能忽略该启动标志（实测仍以正常大小出现），因此启动后
+    还有 _background_minimize 兜底。
+    """
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = 7
+    return si
+
+
+def _minimize_excel_window(pid: int) -> bool:
+    """把这个进程的 Excel 主窗口最小化到任务栏。"""
+    try:
+        import win32gui
+        import win32process
+
+        found: list[int] = []
+
+        def _cb(hwnd, _):
+            if win32gui.GetClassName(hwnd) == "XLMAIN":
+                _, p = win32process.GetWindowThreadProcessId(hwnd)
+                if int(p) == int(pid):
+                    found.append(hwnd)
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+        if not found:
+            return False
+        # 同一个 Excel 进程可能有多个 XLMAIN 顶层框架（主窗口 + 工作簿窗口），
+        # 只最小化第一个时，Excel 在加载过程中会把另一个框架显示到桌面并抢到
+        # 前台。这里把所有该进程的框架都最小化。
+        for hwnd in found:
+            win32gui.ShowWindow(hwnd, 6)      # SW_MINIMIZE
+        return True
+    except Exception as exc:
+        log.debug(f"最小化 Excel PID={pid} 失败（忽略）: {exc}")
+        return False
+
+
+def _background_minimize(proc: subprocess.Popen, launched_base: set[int]) -> None:
+    """启动后把"本次新开的" Excel 主窗口最小化，避免弹到桌面挡住用户。
+
+    Office 会忽略 STARTUPINFO 的 SW_SHOWMINNOACTIVE（实测仍正常显示），
+    因此轮询等待窗口出现后主动 ShowWindow(SW_MINIMIZE)；加载期间可能被
+    Excel 自己再显示出来，所以持续检查约 30s。
+    只处理 Popen 出来的 PID（以及启动前没有任何 Excel 时的唯一新 PID），
+    绝不最小化用户已开着的 Excel。
+    """
+    def _run() -> None:
+        deadline = time.time() + 30
+        logged = False
+        while time.time() < deadline:
+            try:
+                pids = set(excel_pids())
+                if proc.pid in pids:
+                    target = proc.pid
+                elif not launched_base and len(pids) == 1:
+                    # 启动前没有 Excel、现在只有一个 → 这个就是我们拉起的新实例
+                    target = next(iter(pids))
+                else:
+                    target = None
+                if target is not None and target not in launched_base \
+                        and _minimize_excel_window(target) and not logged:
+                    log.info("已把新开的 Excel 窗口最小化到任务栏（不弹到桌面）")
+                    logged = True
+            except Exception:
+                pass
+            time.sleep(0.3)
+        if not logged:
+            log.debug("未能最小化新开的 Excel 窗口（不影响流程）")
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _has_visible_window(pid: int | None) -> bool:
+    """该 PID 是否有可见的 Excel 主窗口（XLMAIN）。
+
+    Quit 被外部 COM 引用忽略时会留下无窗口僵尸进程；Excel 是单实例，
+    下次 Popen 打开导航表会被它吞掉，AO 登录框弹不出来、SAP* 宏全部
+    不可用——现场表现为"AO 又没了"。pid 未知/查询失败时保守返回 True，
+    绝不因此误杀。
+    """
+    if not pid:
+        return True
+    try:
+        import win32gui
+        import win32process
+
+        found = []
+
+        def _cb(hwnd, _):
+            if win32gui.IsWindowVisible(hwnd) and \
+                    win32gui.GetClassName(hwnd) == "XLMAIN":
+                _, p = win32process.GetWindowThreadProcessId(hwnd)
+                if int(p) == int(pid):
+                    found.append(hwnd)
+                    return False
+            return True
+
+        win32gui.EnumWindows(_cb, None)
+        return bool(found)
+    except Exception:
+        return True
+
+
+def _safe_to_clean_headless(engine: ExcelEngine, pattern: str) -> bool:
+    """无窗口实例是否可安全结束：归属记录为本工具，或只开着导航表本身。"""
+    pid = getattr(engine, "pid", None)
+    owner = read_excel_owner()
+    try:
+        if pid and owner and int(owner.get("pid")) == int(pid) \
+                and owner.get("source") == OWNER_SOURCE_PBF:
+            return True
+    except (TypeError, ValueError):
+        pass
+    try:
+        names = [str(n) for n in engine.workbook_names()]
+    except Exception:
+        return False
+    return bool(names) and all(fnmatch.fnmatch(n, pattern) for n in names)
 
 
 def excel_pids() -> list[int]:
@@ -411,6 +554,20 @@ def _start_ao_login(flow_cfg: dict, expect_login: bool = True,
                         "复用 Excel：%.0fs 内未检测到 AO 登录框（已登录时属正常）；"
                         "若随后的操作卡死在登录框，请在 flow.yaml 调大 "
                         "login.reuse_wait_sec（当前 %.0fs）", wait, wait)
+
+                if ok and expect_login and not ao.saw_login_box:
+                    # 宽限期内没等到登录框：AO 可能只是弹得晚（实测 60.6s 才弹）。
+                    # 启动阶段先放行，但线程继续在后台守候；登录框晚出现时自动
+                    # 填掉，避免主流程的 COM 调用被模态框永久阻塞。
+                    late = late_login_watch_sec(flow_cfg)
+                    if late > 0:
+                        log.info(
+                            "宽限期内未见到 AO 登录框，后台继续守候 %.0fs；"
+                            "若登录框晚出现会自动填写", late)
+                        ao.ensure(late, expect_login=True, poll_interval=1.0)
+                        handle.saw_box = ao.saw_login_box
+                        if ao.saw_login_box:
+                            log.info("晚到的 AO 登录框已处理")
             except Exception as exc:
                 handle.outcome = False
                 handle.error = str(exc)
@@ -524,7 +681,26 @@ def ensure_excel_ready(flow_cfg: dict, kill_stale: bool = False,
             except ExcelError:
                 engine = None
         if engine is not None:
-            _ensure_visible(engine)
+            try:
+                _ensure_visible(engine)
+            except ExcelError:
+                pass
+            if not _has_visible_window(getattr(engine, "pid", None)):
+                if _safe_to_clean_headless(engine, pattern):
+                    log.warning(
+                        f"导航表所在的 Excel PID={engine.pid} 没有可见窗口（僵尸实例），"
+                        "结束它后重新启动 Excel…")
+                    if not quit_excel_verified(engine, "清理无窗口的导航表实例"):
+                        raise ExcelError(
+                            f"无窗口的 Excel 实例（PID={engine.pid}）无法结束："
+                            "Quit 和强制结束都未生效；请手动结束该 EXCEL.EXE 后重试")
+                    engine = None
+                else:
+                    raise ExcelError(
+                        f"检测到无窗口的 Excel 实例（PID={engine.pid}）且导航表在它里面，"
+                        "AO 登录框无法显示；为避免误关其它会话未自动结束。"
+                        "请手动结束该 EXCEL.EXE 后重试")
+        if engine is not None:
             # 这个实例在本次运行前就开着，属于「复用」——即便它是本工具上一轮
             # 启动的，也要靠已有 pbf 记录保留归属；不能把用户自己打开的 Excel
             # 误记成 pbf 实例而在以后自动关掉。
@@ -552,7 +728,28 @@ def ensure_excel_ready(flow_cfg: dict, kill_stale: bool = False,
             empty = engine.workbook_count() == 0
         except ExcelError:
             engine = None
-        if engine is not None and empty:
+        if engine is not None and not _has_visible_window(getattr(engine, "pid", None)):
+            # 无窗口实例：Excel 单实例机制会让新开的导航表落回这里，AO 登录框
+            # 根本弹不出来。能确认是我们自己的/只开着导航表的就清理掉重启动。
+            if _safe_to_clean_headless(engine, pattern):
+                log.warning(
+                    f"检测到无窗口 Excel PID={engine.pid}（僵尸实例），"
+                    "结束它后重新启动 Excel…")
+                if not quit_excel_verified(engine, "清理本工具遗留的无窗口实例"):
+                    raise ExcelError(
+                        f"本工具遗留的 Excel 实例（PID={engine.pid}）无法结束："
+                        "Quit 和强制结束都未生效。为避免在僵尸实例上继续操作，"
+                        "流程已停止；请手动结束该 EXCEL.EXE 后重试")
+                time.sleep(1)
+            else:
+                log.warning(
+                    f"检测到无窗口 Excel PID={engine.pid}，但不是本工具启动的"
+                    "（无归属记录）——不自动关闭，避免破坏其它会话或用户数据；"
+                    "若流程卡住，请手动关闭该实例")
+                raise ExcelError(
+                    f"检测到无窗口 Excel 实例（PID={engine.pid}），AO 登录框无法显示；"
+                    "为避免误关其它会话未自动结束。请手动结束该 EXCEL.EXE 后重试")
+        elif engine is not None and empty:
             owner = read_excel_owner()
             owned = bool(owner and owner.get("pid") == engine.pid
                          and owner.get("source") == OWNER_SOURCE_PBF)
@@ -617,15 +814,18 @@ def ensure_excel_ready(flow_cfg: dict, kill_stale: bool = False,
     else:
         log.info(f"正在打开导航表：{path}")
         try:
-            subprocess.Popen([excel_exe, str(path)])
+            proc = subprocess.Popen([excel_exe, str(path)],
+                                    startupinfo=_background_startupinfo())
         except Exception as exc:
             raise ExcelError(f"启动 Excel 打开导航表失败：{exc}") from exc
+        _background_minimize(proc, set(launched_base))
         opened_now = True
         # 后台登录：模态登录框会阻塞 Excel COM，用 uiautomation 线程先把它填掉
         login_handle = _start_ao_login(
             flow_cfg, no_box_ok_after=launch_no_box_ok_sec(flow_cfg))
 
     deadline = time.time() + wait_sec
+    headless_since: float | None = None
     while time.time() < deadline:
         time.sleep(3)
         raise_if_cancelled()
@@ -633,6 +833,14 @@ def ensure_excel_ready(flow_cfg: dict, kill_stale: bool = False,
             # 按文件路径绑到真正开着导航表的实例；未出现/繁忙时抛错并继续轮询。
             engine = ExcelEngine(timeout_sec=5, workbook_path=str(path))
             engine.find_workbook(pattern)
+            if not _has_visible_window(getattr(engine, "pid", None)):
+                headless_since = headless_since or time.time()
+                if time.time() - headless_since > 30:
+                    raise _HeadlessExcelError(
+                        f"导航表打开在无窗口 Excel 实例（PID={engine.pid}）中，"
+                        "AO 无法加载；请手动结束该 EXCEL.EXE 后重试")
+                raise ExcelError(f"Excel PID={engine.pid} 主窗口尚未出现")
+            headless_since = None
             try:
                 engine._excel.DisplayAlerts = False
             except Exception:
@@ -646,7 +854,7 @@ def ensure_excel_ready(flow_cfg: dict, kill_stale: bool = False,
                 # 等登录出结果；失败不在这里吞掉——run_flow 看句柄 outcome
                 # 决定跳过登录还是明确报错（密码错误时"线程已结束"≠登录成功）。
                 # 分片等待，取消时能立即收尾，而不是拖到 Web 端硬杀进程树。
-                login_deadline = time.time() + 90
+                login_deadline = time.time() + 120
                 while time.time() < login_deadline:
                     raise_if_cancelled()
                     if login_handle.wait(timeout=1) is not None:
@@ -662,6 +870,8 @@ def ensure_excel_ready(flow_cfg: dict, kill_stale: bool = False,
                     and getattr(login_handle, "saw_box", False)):
                 wait_ao_login_idle(mark, flow_cfg)
             return mark
+        except _HeadlessExcelError:
+            raise
         except ExcelError:
             continue
     raise ExcelError(f"等待导航表打开超时（{wait_sec}s）")
